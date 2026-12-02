@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# antigravity-switch: run several Google Antigravity accounts on one Mac.
+#
+# Every profile is its own home folder (~/.antigravity-switch/<name>), so agy and the
+# Antigravity app keep their own login, conversations and settings there. Your normal
+# dotfiles (.gitconfig, .ssh, .config, .zshrc, ...) are linked in, so tools keep working.
+# Each profile has its own small keychain for its sign-in. Your main account keeps ~/.gemini.
+#
+# https://github.com/SaschaHeyer/antigravity-switch  ·  Mac app: https://antigravityswitch.dev
+set -euo pipefail
+
+VERSION="1.0.0"
+# The real home, even when this runs inside a profile (where HOME is the profile).
+REAL_HOME="${ANTIGRAVITY_SWITCH_MAIN_HOME:-$(eval echo "~$(id -un)")}"
+ROOT="${ANTIGRAVITY_SWITCH_ROOT:-$REAL_HOME/.antigravity-switch}"
+MARKER=".switch-profile-name"          # same marker as the Switch for Antigravity Mac app
+SHARED_CONFIG="GEMINI.md skills mcp_config.json plugins hooks.json"   # in ~/.gemini/config
+SHARED_GEMINI="GEMINI.md"                                             # in ~/.gemini
+ZSHRC="$REAL_HOME/.zshrc"
+APP="/Applications/Antigravity.app"
+APP_ID="com.google.antigravity"
+
+if [ -t 1 ]; then
+  B=$'\033[1m'; D=$'\033[2m'; G=$'\033[32m'; R=$'\033[31m'; Y=$'\033[33m'; L=$'\033[38;5;75m'; X=$'\033[0m'
+else
+  B=""; D=""; G=""; R=""; Y=""; L=""; X=""
+fi
+ok()   { printf '  %s✔%s  %s\n' "$G" "$X" "$1"; }
+err()  { printf '  %s✘%s  %s\n' "$R" "$X" "$1" >&2; }
+warn() { printf '  %s!%s  %s\n' "$Y" "$X" "$1"; }
+dim()  { printf '  %s%s%s\n' "$D" "$1" "$X"; }
+
+usage() {
+  cat <<EOF
+
+  ${B}${L}antigravity-switch${X} ${D}v${VERSION}${X}  run several Google Antigravity accounts side by side
+
+  ${B}Usage${X}
+    antigravity-switch                    list profiles and pick one to open
+    antigravity-switch <name> [args…]     open agy for a profile (args go to agy)
+    antigravity-switch create <name>      new profile in ~/.antigravity-switch/<name>
+                 [--no-share]             ${D}don't link GEMINI.md, skills, MCP servers and plugins from main${X}
+                 [--no-alias]             ${D}don't add an agy-<name> alias to ~/.zshrc${X}
+    antigravity-switch app <name>         open the Antigravity app on this profile, in its own window
+    antigravity-switch ide <name>         the same for the older Antigravity IDE
+    antigravity-switch list               profiles with their account and plan
+    antigravity-switch status [name]      signed in or not (exit code 0 when signed in)
+    antigravity-switch remove <name>      remove a profile (asks first)
+    antigravity-switch env <name>         print the export line, for scripts
+    antigravity-switch version
+
+  ${D}"main" is your normal home and ~/.gemini. Sign a profile in by opening it: agy asks on first start.${X}
+  ${D}On a Mac, Switch for Antigravity does all of this with one click: https://antigravityswitch.dev${X}
+
+EOF
+}
+
+need_agy() {
+  command -v agy >/dev/null 2>&1 && return 0
+  [ -x "$REAL_HOME/.local/bin/agy" ] && { PATH="$REAL_HOME/.local/bin:$PATH"; return 0; }
+  err "agy not found. Install the Antigravity CLI: https://antigravity.google/cli"; exit 1
+}
+
+valid_name() {
+  local n="$1"
+  [ -n "$n" ] || { err "Give the profile a name."; return 1; }
+  case "$n" in main|default) err "'$n' is your main account."; return 1 ;; esac
+  printf '%s' "$n" | grep -qE '^[A-Za-z][A-Za-z0-9_-]{0,31}$' ||
+    { err "Use letters, numbers, - and _, starting with a letter, 32 characters max."; return 1; }
+}
+
+is_main() { [ "$1" = main ] || [ "$1" = default ]; }
+home_of() { if is_main "$1"; then printf '%s' "$REAL_HOME"; else printf '%s/%s' "$ROOT" "$1"; fi; }
+is_profile() { is_main "$1" || [ -f "$(home_of "$1")/$MARKER" ]; }
+
+profiles() {
+  local d
+  for d in "$ROOT"/*/; do
+    [ -f "$d$MARKER" ] || continue
+    d="${d%/}"; printf '%s\n' "${d##*/}"
+  done
+}
+
+keychain_of() { printf '%s/Library/Keychains/login.keychain-db' "$1"; }
+
+# Make the profile's home ready to run in. Safe to call before every start: it only adds
+# what's missing and never writes anything into the real home.
+#  - every entry of the real home is linked in, except .gemini, Library and this tool's folder,
+#    so git, gh, gcloud, ssh and your shell setup work as usual
+#  - Library is a real folder with its own Keychains, Preferences, Application Support,
+#    Caches, Logs and Saved Application State; the rest of ~/Library is linked
+#  - Application Support and Preferences link everything except Antigravity's own folders
+#    and the keychain search list
+#  - a keychain of its own with an empty password, so agy and the app store this profile's
+#    sign-in there instead of in your login keychain, where two profiles would overwrite
+#    each other. Your login keychain comes second in the profile's search list, so tools
+#    like gh and git still find their passwords. An empty "gemini / antigravity" item in
+#    the profile keychain stops agy from falling through to your main sign-in.
+link_missing() {   # link_missing <from dir> <to dir> [names to leave out...]
+  local from="$1" to="$2" e n s hit; shift 2
+  for e in "$from"/.[!.]* "$from"/..?* "$from"/*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    [ "$e" = "$ROOT" ] && continue
+    n="${e##*/}"; hit=0
+    for s in "$@"; do [ "$n" = "$s" ] && { hit=1; break; }; done
+    [ "$hit" = 1 ] && continue
+    [ -e "$to/$n" ] || [ -L "$to/$n" ] || ln -s "$e" "$to/$n"
+  done
+}
+prepare() {
+  local h="$1"
+  mkdir -p "$h/.gemini/config" "$h/Library/Keychains" "$h/Library/Preferences" "$h/Library/Application Support" \
+           "$h/Library/Caches" "$h/Library/Logs" "$h/Library/Saved Application State"
+  link_missing "$REAL_HOME" "$h" .gemini Library .antigravity-switch .Trash .CFUserTextEncoding .DS_Store
+  link_missing "$REAL_HOME/Library" "$h/Library" Keychains Preferences "Application Support" Caches Logs "Saved Application State"
+  link_missing "$REAL_HOME/Library/Application Support" "$h/Library/Application Support" Antigravity "Antigravity IDE" "Switch for Antigravity"
+  link_missing "$REAL_HOME/Library/Preferences" "$h/Library/Preferences" com.apple.security.plist
+  [ "$(uname)" = Darwin ] || return 0
+  local kc login; kc="$(keychain_of "$h")"; login="$REAL_HOME/Library/Keychains/login.keychain-db"
+  if [ ! -f "$kc" ]; then
+    HOME="$h" security create-keychain -p "" "$kc" >/dev/null 2>&1 || { warn "Couldn't create the profile keychain."; return 0; }
+    HOME="$h" security set-keychain-settings "$kc" >/dev/null 2>&1 || true
+  fi
+  HOME="$h" security unlock-keychain -p "" "$kc" >/dev/null 2>&1 || true
+  if [ -f "$login" ]; then
+    HOME="$h" security list-keychains -d user -s "$kc" "$login" >/dev/null 2>&1 || true
+  else
+    HOME="$h" security list-keychains -d user -s "$kc" >/dev/null 2>&1 || true
+  fi
+  HOME="$h" security find-generic-password -s gemini -a antigravity "$kc" >/dev/null 2>&1 ||
+    HOME="$h" security add-generic-password -s gemini -a antigravity -w "" "$kc" >/dev/null 2>&1 || true
+}
+
+# Who a home is signed in as: the email and plan agy saved with its token, from the
+# profile's keychain or the token file. Read locally, nothing is sent anywhere.
+account() {
+  local h="$1" raw=""
+  if [ "$(uname)" = Darwin ]; then
+    if [ "$h" = "$REAL_HOME" ]; then
+      raw="$(security find-generic-password -s gemini -a antigravity -w 2>/dev/null || true)"
+    elif [ -f "$(keychain_of "$h")" ]; then
+      HOME="$h" security unlock-keychain -p "" "$(keychain_of "$h")" >/dev/null 2>&1 || true
+      raw="$(HOME="$h" security find-generic-password -s gemini -a antigravity -w "$(keychain_of "$h")" 2>/dev/null || true)"
+      # the empty placeholder means: signed out in the keychain, maybe signed in with the token file
+    fi
+  fi
+  [ -n "$raw" ] || { [ -f "$h/.gemini/jetski-standalone-oauth-token" ] && raw="$(cat "$h/.gemini/jetski-standalone-oauth-token")"; }
+  [ -n "$raw" ] || { printf 'not signed in'; return 1; }
+  printf '%s' "$raw" | python3 -c '
+import base64, json, sys
+raw = sys.stdin.read().strip()
+for pre in ("go-keyring-base64:", "go-keyring-encoded:"):
+    if raw.startswith(pre):
+        raw = base64.b64decode(raw[len(pre):]).decode()
+d = json.loads(raw)
+email = d.get("id_token_email")
+if not email and d.get("id_token"):
+    p = d["id_token"].split(".")[1]; p += "=" * (-len(p) % 4)
+    email = json.loads(base64.urlsafe_b64decode(p)).get("email")
+plan = d.get("tier_display_name")
+print((email or "signed in") + (f"  ·  {plan}" if plan else ""), end="")
+' 2>/dev/null || printf 'signed in'
+}
+
+cmd_list() {
+  printf '\n  %sProfiles%s\n\n' "$B" "$X"
+  printf '  %s%-14s%s %s%-30s%s %s\n' "$B" main "$X" "$D" "~/.gemini" "$X" "$(account "$REAL_HOME" || true)"
+  local n
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    printf '  %s%-14s%s %s%-30s%s %s\n' "$B" "$n" "$X" "$D" "~/.antigravity-switch/$n" "$X" "$(account "$(home_of "$n")" || true)"
+  done < <(profiles)
+  echo
+}
+
+cmd_status() {
+  local name="${1:-}" a
+  if [ -z "$name" ]; then cmd_list; return; fi
+  is_profile "$name" || { err "No profile '$name'."; exit 1; }
+  if a="$(account "$(home_of "$name")")"; then ok "$name: $a"; else warn "$name: not signed in"; exit 3; fi
+}
+
+cmd_create() {
+  local name="" share=1 alias=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-share) share=0 ;;
+      --no-alias) alias=0 ;;
+      -*) err "Unknown option $1"; exit 1 ;;
+      *) name="$1" ;;
+    esac
+    shift
+  done
+  valid_name "$name" || exit 1
+  local h; h="$(home_of "$name")"
+  if [ -f "$h/$MARKER" ]; then err "Profile '$name' already exists."; exit 1; fi
+  if [ -e "$h" ]; then err "$h already exists and isn't an antigravity-switch profile."; exit 1; fi
+  mkdir -p "$h"
+  printf '%s\n' "$name" > "$h/$MARKER"
+  printf '\n  %sCreating %s%s\n\n' "$B" "$name" "$X"
+  prepare "$h"
+  if [ "$share" = 1 ]; then
+    local item
+    for item in $SHARED_CONFIG; do
+      if [ -e "$REAL_HOME/.gemini/config/$item" ] && [ ! -e "$h/.gemini/config/$item" ]; then
+        ln -s "$REAL_HOME/.gemini/config/$item" "$h/.gemini/config/$item"; dim "→ config/$item shared with main"
+      fi
+    done
+    for item in $SHARED_GEMINI; do
+      if [ -e "$REAL_HOME/.gemini/$item" ] && [ ! -e "$h/.gemini/$item" ]; then
+        ln -s "$REAL_HOME/.gemini/$item" "$h/.gemini/$item"; dim "→ $item shared with main"
+      fi
+    done
+  fi
+  ok "~/.antigravity-switch/$name"
+  if [ "$alias" = 1 ]; then
+    touch "$ZSHRC"
+    if grep -q "alias agy-${name}=" "$ZSHRC"; then
+      dim "alias agy-$name already in ~/.zshrc"
+    else
+      printf '\n# Antigravity profile: %s\nalias agy-%s='\''antigravity-switch %s'\''\n' "$name" "$name" "$name" >> "$ZSHRC"
+      ok "alias agy-$name added to ~/.zshrc"
+    fi
+  fi
+  printf '\n  Next: %santigravity-switch %s%s  %s(agy asks you to sign in; use a private browser window for a second Google account)%s\n\n' "$L" "$name" "$X" "$D" "$X"
+}
+
+cmd_open() {
+  local name="$1"; shift
+  is_profile "$name" || { err "No profile '$name'. Create it: antigravity-switch create $name"; exit 1; }
+  need_agy
+  if is_main "$name"; then HOME="$REAL_HOME" exec agy "$@"; fi
+  local h; h="$(home_of "$name")"
+  prepare "$h"
+  HOME="$h" ANTIGRAVITY_SWITCH_PROFILE="$name" exec agy "$@"
+}
+
+# The Antigravity app runs once per data folder. With its own HOME and --user-data-dir it
+# starts a separate instance whose language server keeps this profile's ~/.gemini.
+# The older Antigravity IDE (a VS Code fork) works the same way.
+open_desktop() {
+  local name="$1" path="$2" id="$3" folder="$4"
+  is_profile "$name" || { err "No profile '$name'."; exit 1; }
+  [ "$(uname)" = Darwin ] || { err "The desktop apps are macOS only."; exit 1; }
+  local app="$path"
+  [ -d "$app" ] || app="$(mdfind "kMDItemCFBundleIdentifier == '$id'" 2>/dev/null | head -1)"
+  [ -n "$app" ] && [ -d "$app" ] || { err "${path##*/} isn't installed: https://antigravity.google"; exit 1; }
+  if is_main "$name"; then exec open -a "$app"; fi
+  local h; h="$(home_of "$name")"
+  prepare "$h"
+  local data="$h/Library/Application Support/$folder"
+  mkdir -p "$data"
+  exec open -n --env "HOME=$h" --env "ANTIGRAVITY_SWITCH_PROFILE=$name" "$app" --args "--user-data-dir=$data"
+}
+cmd_app() { open_desktop "${1:-main}" "$APP" "$APP_ID" "Antigravity"; }
+cmd_ide() { open_desktop "${1:-main}" "/Applications/Antigravity IDE.app" "com.google.antigravity-ide" "Antigravity IDE"; }
+
+cmd_remove() {
+  local name="${1:-}" yes="${2:-}"
+  [ -n "$name" ] || { err "Which profile? antigravity-switch remove <name>"; exit 1; }
+  is_main "$name" && { err "Your main account can't be removed here."; exit 1; }
+  is_profile "$name" || { err "No profile '$name'."; exit 1; }
+  local h; h="$(home_of "$name")"
+  if [ "$yes" != "-y" ] && [ "$yes" != "--yes" ]; then
+    printf '\n  Remove %s%s%s? This deletes %s (its login, conversations and settings) and the agy-%s alias.\n  Your real files linked into it stay. [y/N] ' "$B" "$name" "$X" "$h" "$name"
+    local a; read -r a
+    case "$a" in y|Y|yes) ;; *) dim "Kept."; exit 0 ;; esac
+  fi
+  # Remove the links first so nothing is ever followed into the real home.
+  find "$h" -maxdepth 1 -type l -delete 2>/dev/null || true
+  find "$h/Library" -maxdepth 1 -type l -delete 2>/dev/null || true
+  find "$h/Library/Application Support" "$h/Library/Preferences" -maxdepth 1 -type l -delete 2>/dev/null || true
+  find "$h/.gemini" "$h/.gemini/config" -maxdepth 1 -type l -delete 2>/dev/null || true
+  rm -rf "$h"
+  if [ -f "$ZSHRC" ]; then
+    local tmp; tmp="$(mktemp)"
+    grep -v -e "^# Antigravity profile: ${name}\$" -e "^alias agy-${name}=" "$ZSHRC" > "$tmp" || true
+    cat "$tmp" > "$ZSHRC"; rm -f "$tmp"
+  fi
+  ok "Removed $name"
+}
+
+cmd_pick() {
+  local list=(main) n
+  while IFS= read -r n; do [ -n "$n" ] && list+=("$n"); done < <(profiles)
+  cmd_list
+  if [ ${#list[@]} -eq 1 ]; then
+    dim "Only the main profile so far. Make one: antigravity-switch create work"; echo; return
+  fi
+  PS3="  Open which profile? "
+  select n in "${list[@]}"; do
+    [ -n "${n:-}" ] && cmd_open "$n"
+    break
+  done
+}
+
+case "${1:-}" in
+  "") cmd_pick ;;
+  -h|--help|help) usage ;;
+  -v|--version|version) echo "antigravity-switch $VERSION" ;;
+  list|ls) cmd_list ;;
+  status) cmd_status "${2:-}" ;;
+  create|new) shift; cmd_create "$@" ;;
+  app) cmd_app "${2:-main}" ;;
+  ide) cmd_ide "${2:-main}" ;;
+  remove|rm|delete) cmd_remove "${2:-}" "${3:-}" ;;
+  env)
+    is_profile "${2:-}" 2>/dev/null || { err "antigravity-switch env <name>"; exit 1; }
+    printf 'export HOME=%q\n' "$(home_of "$2")" ;;
+  *) cmd_open "$@" ;;
+esac
