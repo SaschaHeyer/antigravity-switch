@@ -218,7 +218,10 @@ cmd_create() {
     if grep -q "alias agy-${name}=" "$ZSHRC"; then
       dim "alias agy-$name already in ~/.zshrc"
     else
-      printf '\n# Antigravity profile: %s\nalias agy-%s='\''antigravity-switch %s'\''\n' "$name" "$name" "$name" >> "$ZSHRC"
+      # Self-contained, so it works without this script: unlock the profile keychain (locked
+      # again after every restart), then agy with the profile as home.
+      printf '\n# Antigravity profile: %s\nalias agy-%s='\''security unlock-keychain -p "" "%s" 2>/dev/null; HOME="%s" agy'\''\n' \
+        "$name" "$name" "$(keychain_of "$h")" "$h" >> "$ZSHRC"
       ok "alias agy-$name added to ~/.zshrc"
     fi
   fi
@@ -304,6 +307,7 @@ case "${1:-}" in
   app) cmd_app "${2:-main}" ;;
   ide) cmd_ide "${2:-main}" ;;
   remove|rm|delete) cmd_remove "${2:-}" "${3:-}" ;;
+  prepare) is_profile "${2:-}" && ! is_main "$2" && prepare "$(home_of "$2")" ;;   # used by the Mac app
   env)
     is_profile "${2:-}" 2>/dev/null || { err "antigravity-switch env <name>"; exit 1; }
     printf 'export HOME=%q\n' "$(home_of "$2")" ;;
